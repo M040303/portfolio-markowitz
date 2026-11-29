@@ -170,6 +170,53 @@ def optimizar_asignacion_paises(
             'observaciones': int(len(conjunto))}, frontera
 
 
+def comparar_ventanas_historicas(
+    retornos_diarios: pd.DataFrame, fx_historico: pd.Series,
+    pesos_us: np.ndarray, pesos_mx: np.ndarray,
+    tickers_us: list[str], tickers_mx: list[str],
+    fraccion_riesgo: float, rf_us_anual: float, rf_mx_anual: float,
+) -> pd.DataFrame:
+    """Sensibilidad de dos carteras fijas a 1, 2 y 3 años bursátiles.
+
+    Los pesos de las acciones son los elegidos con el histórico principal.
+    Sólo se vuelve a optimizar la división EUA/México en cada ventana.
+    """
+    fx = pd.to_numeric(fx_historico, errors='coerce').sort_index()
+    fx.index = pd.to_datetime(fx.index).tz_localize(None)
+    cambio = fx.pct_change(fill_method=None).rename('Cambio USD/MXN')
+    conjunto = retornos_diarios.join(cambio, how='inner').dropna()
+    filas = []
+    rf_us_dia = (1 + rf_us_anual)**(1/252) - 1
+    rf_mx_dia = (1 + rf_mx_anual)**(1/252) - 1
+    for anios in (1, 2, 3):
+        sesiones = 252 * anios
+        if len(conjunto) < sesiones:
+            filas.append({'Ventana': f'{anios} año' + ('s' if anios > 1 else ''),
+                          'Sesiones': len(conjunto), 'Estado': 'Histórico insuficiente'})
+            continue
+        muestra = conjunto.tail(sesiones)
+        asignacion, _ = optimizar_asignacion_paises(
+            muestra[tickers_us + tickers_mx], fx, pesos_us, pesos_mx,
+            tickers_us, tickers_mx, fraccion_riesgo, rf_us_anual, rf_mx_anual)
+        us_local = (fraccion_riesgo * (muestra[tickers_us].to_numpy(float) @ pesos_us)
+                    + (1 - fraccion_riesgo) * rf_us_dia)
+        us_mxn = (1 + us_local) * (1 + muestra['Cambio USD/MXN'].to_numpy(float)) - 1
+        mx = (fraccion_riesgo * (muestra[tickers_mx].to_numpy(float) @ pesos_mx)
+              + (1 - fraccion_riesgo) * rf_mx_dia)
+        filas.append({'Ventana': f'{anios} año' + ('s' if anios > 1 else ''),
+                      'Sesiones': sesiones, 'Estado': 'Disponible',
+                      'Inicio': muestra.index.min().date(),
+                      'Fin': muestra.index.max().date(),
+                      'Retorno EUA anualizado (MXN)': (1 + us_mxn.mean())**252 - 1,
+                      'Retorno México anualizado': (1 + mx.mean())**252 - 1,
+                      'Peso EUA óptimo': asignacion['eua'],
+                      'Peso México óptimo': asignacion['mexico'],
+                      'Retorno global anualizado': (1 + asignacion['retorno_diario'])**252 - 1,
+                      'Volatilidad global anualizada': asignacion['vol_diaria'] * np.sqrt(252),
+                      'Sharpe global anualizado': asignacion['sharpe_anual']})
+    return pd.DataFrame(filas)
+
+
 def optimizar_markowitz(
     retornos: pd.DataFrame,
     rf_anual_referencia: float | np.ndarray,

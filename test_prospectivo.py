@@ -2,7 +2,7 @@
 import unittest
 import numpy as np
 import pandas as pd
-from prospectivo import (ParametrosFX, bootstrap_rendimiento_global, estadisticas_riesgo, optimizar_asignacion_paises, optimizar_markowitz,
+from prospectivo import (ParametrosFX, bootstrap_rendimiento_global, comparar_ventanas_historicas, estadisticas_riesgo, optimizar_asignacion_paises, optimizar_markowitz,
                          preparar_rendimientos,
                          rendimientos_esperados, simular_fx, simular_portafolio,
                          seleccionar_activos_por_correlacion, sortear_tasa,
@@ -128,6 +128,24 @@ class TestProspectivo(unittest.TestCase):
         self.assertGreater(asignacion['eua'], .99)
         self.assertAlmostEqual(asignacion['eua'] + asignacion['mexico'], 1.)
         self.assertEqual(len(frontera), 1001)
+
+    def test_comparativa_historica_usa_tres_ventanas_y_avisa_si_faltan_datos(self):
+        fechas = pd.bdate_range('2022-01-03', periods=801)
+        retornos = pd.DataFrame(0., index=fechas[1:], columns=self.columnas)
+        retornos['US1'] = .001 + .0005 * np.sin(np.arange(800))
+        retornos['MX1'] = .0005 + .0003 * np.cos(np.arange(800))
+        fx = pd.Series(20., index=fechas)
+        tabla = comparar_ventanas_historicas(
+            retornos, fx, self.pus, self.pmx, self.columnas[:2],
+            self.columnas[2:], 1., .04, .08)
+        self.assertEqual(tabla['Sesiones'].tolist(), [252, 504, 756])
+        self.assertEqual(tabla['Estado'].tolist(), ['Disponible'] * 3)
+        np.testing.assert_allclose(tabla['Peso EUA óptimo'] + tabla['Peso México óptimo'], 1.)
+        corta = comparar_ventanas_historicas(
+            retornos.iloc[:300], fx, self.pus, self.pmx, self.columnas[:2],
+            self.columnas[2:], 1., .04, .08)
+        self.assertEqual(corta['Estado'].tolist(),
+                         ['Disponible', 'Histórico insuficiente', 'Histórico insuficiente'])
 
     def test_bootstrap_diario_produce_rutas_diferentes(self):
         r = self.r.copy()
