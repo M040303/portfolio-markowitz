@@ -458,10 +458,14 @@ with st.sidebar:
             help='Remuestrea los rendimientos finales de los escenarios para estimar la precisión de sus estadísticos.')
         semilla = st.number_input('Semilla', 0, 2_147_483_647, 20261119)
         aplicar_hijo = st.checkbox('Trasladar excedente mensual a cartera hija segura', value=True)
+        umbral = st.number_input('Umbral mensual de excedente (%)', min_value=0., max_value=99.,
+                                 value=1.5, step=.1, disabled=not aplicar_hijo,
+                                 help='Cada 21 sesiones, sólo la ganancia que supere este porcentaje pasa a la cuenta hija.') / 100
         aplicar_stop = st.checkbox('Aplicar stop loss individual a cada acción', value=True)
-        umbral = st.number_input('Umbral compartido (%)', min_value=.1, max_value=99., value=1.5, step=.1,
-                                 help='Arriba: cada 21 sesiones, sólo el excedente de la cartera riesgosa de cada país pasa a la hija. Abajo: cada acción que caiga este porcentaje desde su compra se vende al cierre y pasa al refugio seguro.') / 100
-        st.caption('Umbral superior: se evalúa cada 21 sesiones por cartera país. Stop loss inferior: se evalúa diariamente por acción contra su precio de compra. La venta simulada usa el cierre de la sesión que cruza el nivel; puede ser peor que el porcentaje elegido.')
+        stop_loss_pct = st.number_input('Stop loss individual (%)', min_value=.1, max_value=99.,
+                                       value=10., step=.5, disabled=not aplicar_stop,
+                                       help='Cada acción se compara diariamente con su precio de compra. Si cae este porcentaje o más, se vende al cierre y pasa al refugio seguro de su país.') / 100
+        st.caption('Los umbrales son independientes: el excedente se revisa cada 21 sesiones por cartera país y el stop loss cada día por acción. El 10% del stop es un supuesto inicial para comparar escenarios; no existe un porcentaje óptimo universal.')
         ejecutar = st.form_submit_button('Generar análisis', type='primary', width='stretch')
 
 if ejecutar:
@@ -528,7 +532,7 @@ if ejecutar:
                                       list(us), list(mx), fx, rf_us, rf_mx,
                                       float(capital), fr_us, fr_riesgo, int(semilla)+8,
                                       umbral if aplicar_hijo else None,
-                                      umbral if aplicar_stop else None)
+                                      stop_loss_pct if aplicar_stop else None)
             riesgo = estadisticas_riesgo(simul['capital'][:, -1], float(capital))
             esperados = rendimientos_esperados(simul, float(capital), fr_us)
         with st.spinner('Calculando intervalos bootstrap del rendimiento global…'):
@@ -551,7 +555,7 @@ if ejecutar:
             capital=float(capital), fr_us=fr_us, fr_riesgo=fr_riesgo,
             corridas=int(corridas), carteras=int(carteras), escenarios=int(escenarios),
             umbral=umbral if aplicar_hijo else None,
-            stop_loss=umbral if aplicar_stop else None)
+            stop_loss=stop_loss_pct if aplicar_stop else None)
     except Exception as exc:
         st.error(f'No se completó el análisis: {exc}')
 
@@ -610,7 +614,8 @@ with resumen:
         st.info('El stop loss está desactivado: las acciones permanecen hasta el final, salvo los traspasos de excedentes.')
     else:
         st.write(f'Cada acción se vigila **diariamente en su moneda local**. Cuando su valor cae **{a["stop_loss"]:.2%} o más respecto a su precio de compra**, se vende toda esa posición al cierre de la sesión y no se recompra durante la ruta. El saldo pasa al refugio de su país y gana su tasa segura desde el día siguiente.')
-        st.caption('Ejemplo: comprada a $100 con stop de 1.5%, la acción se vende al primer cierre de $98.50 o menos. Si cierra a $98.20, la simulación vende a $98.20, no a $98.50. En EUA el disparador se mide en USD; el saldo final también depende del USD/MXN.')
+        nivel_stop = 100 * (1 - a['stop_loss'])
+        st.caption(f'Ejemplo: comprada a $100 con stop de {a["stop_loss"]:.1%}, la acción se vende al primer cierre de ${nivel_stop:,.2f} o menos. Si cierra aún más abajo, se usa ese cierre, no el nivel de activación. En EUA el disparador se mide en USD; el saldo final también depende del USD/MXN.')
         salidas = tabla_salidas_stop(a)
         s1,s2,s3 = st.columns(3)
         s1.metric('Rutas con alguna acción vendida',
@@ -622,7 +627,7 @@ with resumen:
         st.dataframe(salidas.style.format({'Probabilidad de salida': '{:.1%}',
             'Sesión media de salida': '{:.0f}', 'Sesión mínima': '{:.0f}'}, na_rep='—'),
             hide_index=True, width='stretch')
-        st.caption('La probabilidad de salida es la proporción de rutas en que esa acción cruza el umbral al menos una vez. Un stop de 1.5% diario respecto a la compra puede activarse con frecuencia; ajusta el porcentaje para explorar la sensibilidad.')
+        st.caption('La probabilidad de salida es la proporción de rutas en que esa acción cruza el stop al menos una vez. Compara varias tasas de stop y la opción desactivada: un umbral más amplio permite soportar más fluctuación, pero también puede aumentar la pérdida antes de vender.')
     st.subheader('Rendimiento de la parte en tasa libre de riesgo')
     tasas_tabla = tabla_tasas_libres(a)
     lado_rf_us, lado_rf_mx = st.columns(2)
