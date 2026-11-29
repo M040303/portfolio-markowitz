@@ -75,6 +75,16 @@ class TestProspectivo(unittest.TestCase):
         self.assertAlmostEqual(tabla.iloc[1:]['Valor final esperado (MXN)'].sum(),
                                tabla.iloc[0]['Valor final esperado (MXN)'])
 
+    def test_stop_loss_y_excedente_tienen_umbrales_independientes(self):
+        r = self.r.copy()
+        r['US1'] = -.02
+        amplio = self.simular(retornos=r, umbral_excedente=.015,
+                              umbral_stop_loss=.10)
+        estricto = self.simular(retornos=r, umbral_excedente=.015,
+                                umbral_stop_loss=.015)
+        self.assertTrue(np.all(amplio['dias_stop_eua'][:, 0] == 6))
+        self.assertTrue(np.all(estricto['dias_stop_eua'][:, 0] == 1))
+
     def test_desglose_concilia_en_cada_dia_y_escenario(self):
         r = self.r.copy(); r.iloc[:, :2] = .03; r.iloc[:, 2:] = -.01
         fx = self.fx.copy(); fx[:, 1:] = np.linspace(19., 23., 252)
