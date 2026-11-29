@@ -355,12 +355,15 @@ def simular_portafolio(
     tasa_us: np.ndarray, tasa_mx: np.ndarray, capital_mxn: float,
     fraccion_us: float, fraccion_riesgo: float, semilla: int,
     umbral_excedente: float | None = 0.015,
+    umbral_stop_loss: float | None = None,
 ) -> dict[str, np.ndarray]:
     """Compra inicial y conservación de posiciones durante 252 sesiones.
 
     El bootstrap conjunto conserva correlación histórica entre los diez activos.
     Las rutas cambiarias se generan aparte. Si hay excedente, se transfiere al
     cierre de cada bloque de 21 sesiones y devenga tasa segura desde el día siguiente.
+    Cada acción que toque el stop por primera vez se liquida al cierre de esa
+    sesión y su saldo pasa a un refugio que devenga la tasa local desde mañana.
     """
     n = len(fx)
     dias = 252
@@ -370,6 +373,8 @@ def simular_portafolio(
         raise ValueError('Capital y asignaciones iniciales inválidos.')
     if umbral_excedente is not None and not 0 <= umbral_excedente < 1:
         raise ValueError('El umbral de excedente debe estar entre 0% y 100%.')
+    if umbral_stop_loss is not None and not 0 < umbral_stop_loss < 1:
+        raise ValueError('El stop loss debe ser mayor a 0% y menor a 100%.')
     if set(tickers_us + tickers_mx) != set(retornos.columns):
         raise ValueError('Los activos simulados no coinciden con los optimizados.')
     if not np.isclose(pesos_us.sum(), 1) or not np.isclose(pesos_mx.sum(), 1):
@@ -385,6 +390,8 @@ def simular_portafolio(
     seguro_mx = np.full(n, mx_inicial_mxn * (1 - fraccion_riesgo))
     hijo_us = np.zeros(n)
     hijo_mx = np.zeros(n)
+    refugio_us = np.zeros(n)
+    refugio_mx = np.zeros(n)
     total = np.empty((n, dias + 1)); total_sin_fx = np.empty_like(total)
     cartera_us_mxn = np.empty_like(total)
     cartera_mx_mxn = np.empty_like(total)
@@ -395,14 +402,22 @@ def simular_portafolio(
     hijo_total = np.empty_like(total)
     seguro_us_usd = np.empty_like(total)
     seguro_mx_mxn = np.empty_like(total)
+    refugio_us_usd = np.empty_like(total)
+    refugio_mx_mxn = np.empty_like(total)
+    dias_stop_us = np.zeros_like(activos_us, dtype=np.int16)
+    dias_stop_mx = np.zeros_like(activos_mx, dtype=np.int16)
+    salidas_stop_us_mxn = np.zeros_like(activos_us)
+    salidas_stop_mx_mxn = np.zeros_like(activos_mx)
     transferencias = np.zeros((n, 12))
     transferencias_us_mxn = np.zeros_like(transferencias)
     transferencias_mx_mxn = np.zeros_like(transferencias)
     def guardar(j: int) -> None:
-        usd = activos_us.sum(axis=1) + seguro_us
-        mxn = activos_mx.sum(axis=1) + seguro_mx
+        usd = activos_us.sum(axis=1) + seguro_us + refugio_us
+        mxn = activos_mx.sum(axis=1) + seguro_mx + refugio_mx
         seguro_us_usd[:, j] = seguro_us
         seguro_mx_mxn[:, j] = seguro_mx
+        refugio_us_usd[:, j] = refugio_us
+        refugio_mx_mxn[:, j] = refugio_mx
         cartera_us_mxn[:, j] = usd * fx[:, j]
         cartera_mx_mxn[:, j] = mxn
         hijo_us_mxn[:, j] = hijo_us * fx[:, j]
@@ -417,8 +432,10 @@ def simular_portafolio(
     rng = np.random.default_rng(semilla)
     tasa_dia_us = (1 + tasa_us) ** (1 / dias) - 1
     tasa_dia_mx = (1 + tasa_mx) ** (1 / dias) - 1
-    previo_us = activos_us.sum(axis=1)
-    previo_mx = activos_mx.sum(axis=1)
+    previo_us = activos_us.copy()
+    previo_mx = activos_mx.copy()
+    indice_us = np.ones_like(activos_us)
+    indice_mx = np.ones_like(activos_mx)
     for j in range(1, dias + 1):
         # Un mismo día histórico para los diez activos conserva su dependencia.
         r = historico[rng.integers(0, len(historico), size=n)]
@@ -426,13 +443,32 @@ def simular_portafolio(
         activos_mx *= 1 + r[:, len(tickers_us):]
         seguro_us *= 1 + tasa_dia_us
         seguro_mx *= 1 + tasa_dia_mx
+        refugio_us *= 1 + tasa_dia_us
+        refugio_mx *= 1 + tasa_dia_mx
         hijo_us *= 1 + tasa_dia_us
         hijo_mx *= 1 + tasa_dia_mx
+        if umbral_stop_loss is not None:
+            indice_us *= 1 + r[:, :len(tickers_us)]
+            indice_mx *= 1 + r[:, len(tickers_us):]
+            toca_us = ((indice_us <= 1 - umbral_stop_loss)
+                       & (dias_stop_us == 0) & (activos_us > 0))
+            toca_mx = ((indice_mx <= 1 - umbral_stop_loss)
+                       & (dias_stop_mx == 0) & (activos_mx > 0))
+            salidas_stop_us_mxn[toca_us] = activos_us[toca_us] * np.broadcast_to(fx[:, j, None], activos_us.shape)[toca_us]
+            salidas_stop_mx_mxn[toca_mx] = activos_mx[toca_mx]
+            refugio_us += np.where(toca_us, activos_us, 0).sum(axis=1)
+            refugio_mx += np.where(toca_mx, activos_mx, 0).sum(axis=1)
+            activos_us[toca_us] = 0
+            activos_mx[toca_mx] = 0
+            previo_us[toca_us] = 0
+            previo_mx[toca_mx] = 0
+            dias_stop_us[toca_us] = j
+            dias_stop_mx[toca_mx] = j
         if umbral_excedente is not None and j % 21 == 0:
             valor_us = activos_us.sum(axis=1)
             valor_mx = activos_mx.sum(axis=1)
-            trans_us = np.maximum(valor_us - previo_us * (1 + umbral_excedente), 0)
-            trans_mx = np.maximum(valor_mx - previo_mx * (1 + umbral_excedente), 0)
+            trans_us = np.maximum(valor_us - previo_us.sum(axis=1) * (1 + umbral_excedente), 0)
+            trans_mx = np.maximum(valor_mx - previo_mx.sum(axis=1) * (1 + umbral_excedente), 0)
             activos_us *= np.divide(valor_us - trans_us, valor_us, out=np.ones(n), where=valor_us > 0)[:, None]
             activos_mx *= np.divide(valor_mx - trans_mx, valor_mx, out=np.ones(n), where=valor_mx > 0)[:, None]
             hijo_us += trans_us
@@ -442,8 +478,8 @@ def simular_portafolio(
             transferencias[:, j // 21 - 1] = (transferencias_us_mxn[:, j // 21 - 1]
                                                 + transferencias_mx_mxn[:, j // 21 - 1])
         if j % 21 == 0:
-            previo_us = activos_us.sum(axis=1)
-            previo_mx = activos_mx.sum(axis=1)
+            previo_us = activos_us.copy()
+            previo_mx = activos_mx.copy()
         guardar(j)
     return {'capital': total, 'capital_sin_fx': total_sin_fx,
             'eua': cartera_us_mxn, 'mexico': cartera_mx_mxn,
@@ -452,6 +488,12 @@ def simular_portafolio(
             'mexico_con_hija': pais_mx_total,
             'seguro_eua_usd': seguro_us_usd,
             'seguro_mexico_mxn': seguro_mx_mxn,
+            'refugio_eua_usd': refugio_us_usd,
+            'refugio_mexico_mxn': refugio_mx_mxn,
+            'dias_stop_eua': dias_stop_us,
+            'dias_stop_mexico': dias_stop_mx,
+            'salidas_stop_eua_mxn': salidas_stop_us_mxn,
+            'salidas_stop_mexico_mxn': salidas_stop_mx_mxn,
             'transferencias': transferencias,
             'transferencias_us_mxn': transferencias_us_mxn,
             'transferencias_mx_mxn': transferencias_mx_mxn}
@@ -557,18 +599,24 @@ def tabla_resumen_componentes(simulacion: dict[str, np.ndarray], fx: np.ndarray,
     fx_final = fx[:, -1]
     seguro_us = simulacion['seguro_eua_usd'][:, -1] * fx_final
     seguro_mx = simulacion['seguro_mexico_mxn'][:, -1]
+    refugio_us = simulacion['refugio_eua_usd'][:, -1] * fx_final
+    refugio_mx = simulacion['refugio_mexico_mxn'][:, -1]
     retiro_us = simulacion['transferencias_us_mxn'].sum(axis=1)
     retiro_mx = simulacion['transferencias_mx_mxn'].sum(axis=1)
+    salida_us = simulacion['salidas_stop_eua_mxn'].sum(axis=1)
+    salida_mx = simulacion['salidas_stop_mexico_mxn'].sum(axis=1)
     componentes = [
         ('Portafolio global', capital, np.zeros(len(fx)), simulacion['capital'][:, -1], np.zeros(len(fx))),
         ('Acciones · México', mx * fraccion_riesgo, np.zeros(len(fx)),
-         simulacion['mexico'][:, -1] - seguro_mx, retiro_mx),
+         simulacion['mexico'][:, -1] - seguro_mx - refugio_mx, retiro_mx + salida_mx),
         ('Acciones · EUA (MXN)', us * fraccion_riesgo, np.zeros(len(fx)),
-         simulacion['eua'][:, -1] - seguro_us, retiro_us),
+         simulacion['eua'][:, -1] - seguro_us - refugio_us, retiro_us + salida_us),
         ('Tasa segura · México', mx * (1 - fraccion_riesgo), np.zeros(len(fx)),
          seguro_mx, np.zeros(len(fx))),
         ('Tasa segura · EUA (MXN)', us * (1 - fraccion_riesgo), np.zeros(len(fx)),
          seguro_us, np.zeros(len(fx))),
+        ('Refugio stop loss · México', 0., salida_mx, refugio_mx, np.zeros(len(fx))),
+        ('Refugio stop loss · EUA (MXN)', 0., salida_us, refugio_us, np.zeros(len(fx))),
         ('Hija · México', 0., retiro_mx, simulacion['hijo_mexico'][:, -1], np.zeros(len(fx))),
         ('Hija · EUA (MXN)', 0., retiro_us, simulacion['hijo_eua'][:, -1], np.zeros(len(fx))),
     ]
