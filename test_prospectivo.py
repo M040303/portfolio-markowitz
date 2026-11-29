@@ -98,6 +98,8 @@ class TestProspectivo(unittest.TestCase):
     def test_riesgo_y_tasa(self):
         r = estadisticas_riesgo(np.array([80.,90.,110.,120.]), 100.)
         self.assertAlmostEqual(r['prob_perdida'], .5)
+        self.assertAlmostEqual(r['p05'], np.quantile([80.,90.,110.,120.], .05))
+        self.assertAlmostEqual(r['var95'], max(0., 100. - r['p05']))
         self.assertGreaterEqual(r['es95'], r['var95'])
         self.assertAlmostEqual(r['var95_pct'], r['var95']/100.)
         np.testing.assert_allclose(sortear_tasa(3,.04,.04,.04,1), .04)
@@ -178,6 +180,8 @@ class TestProspectivo(unittest.TestCase):
                                tabla.iloc[0]['Valor final esperado (MXN)'])
         self.assertAlmostEqual(detalle['Ganancia esperada (MXN)'].sum(),
                                tabla.iloc[0]['Ganancia esperada (MXN)'])
+        self.assertAlmostEqual(tabla.iloc[0]['Cut off 5% (MXN)'],
+                               np.quantile(x['capital'][:, -1], .05))
         np.testing.assert_allclose(x['transferencias_us_mxn'] +
                                    x['transferencias_mx_mxn'], x['transferencias'])
 
