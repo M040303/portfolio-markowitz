@@ -342,7 +342,12 @@ def excel_descargable(analisis: dict) -> bytes:
         'Rf México anual': analisis['rf_mx']})
     resumen = pd.DataFrame([{k: v for k, v in analisis['riesgo'].items()
                              if k not in ('var95', 'var95_pct')}]).T.rename(columns={0:'Valor'})
+    resumen = resumen.rename(index={'p05': 'Cut off 5% (MXN)'})
     resumen.loc['VaR global 95% (%)', 'Valor'] = 100 * analisis['riesgo']['var95_pct']
+    resumen.loc['Umbral mensual de excedente (%)', 'Valor'] = (
+        100 * analisis['umbral'] if analisis['umbral'] is not None else np.nan)
+    resumen.loc['Traslado esperado a hija (MXN)', 'Valor'] = float(
+        simul['transferencias'].sum(axis=1).mean())
     trayectorias = pd.DataFrame({
         'Sesión': np.arange(253), 'Fecha aproximada': pd.bdate_range(analisis['fecha_base'], periods=253), 'Capital p05': np.quantile(simul['capital'], .05, axis=0),
         'Capital mediano': np.median(simul['capital'], axis=0),
@@ -431,7 +436,9 @@ with st.sidebar:
         semilla = st.number_input('Semilla', 0, 2_147_483_647, 20261119)
         aplicar_hijo = st.checkbox('Trasladar excedente mensual a cartera hija segura', value=True)
         umbral = st.number_input('Umbral mensual (%)', min_value=0., max_value=99., value=1.5, step=.1,
-                                 disabled=not aplicar_hijo) / 100
+                                 disabled=not aplicar_hijo,
+                                 help='Cada 21 sesiones se compara el valor de la cartera riesgosa de cada país con su valor al inicio del bloque. Sólo el excedente sobre este porcentaje pasa a la cuenta hija segura.') / 100
+        st.caption('Regla de excedente: cada 21 sesiones, si la cartera riesgosa de un país supera su saldo al inicio del bloque más el umbral, sólo esa ganancia excedente pasa a la hija y desde el día siguiente gana la tasa segura de ese país. Si no supera el umbral, no hay traslado. Esta regla no vende por pérdidas.')
         ejecutar = st.form_submit_button('Generar análisis', type='primary', width='stretch')
 
 if ejecutar:
@@ -558,11 +565,21 @@ with resumen:
         'Inversión inicial (MXN)': '${:,.0f}',
         'Aportaciones esperadas (MXN)': '${:,.0f}',
         'Valor final esperado (MXN)': '${:,.0f}',
+        'Cut off 5% (MXN)': '${:,.0f}',
         'Ganancia esperada (MXN)': '${:,.0f}',
         'Rendimiento': '{:.2%}', 'Riesgo (desv. % sobre base)': '{:.2%}',
         'VaR 95%': '{:.2%}'}, na_rep='—'), hide_index=True, width='stretch')
     st.caption('La ganancia de las carteras de acciones incluye los excedentes retirados y enviados a la hija; la ganancia de la hija excluye esas aportaciones. Así, las ganancias de los seis componentes suman la ganancia global. En las hijas, el rendimiento y el riesgo se calculan sobre las aportaciones esperadas, no sobre un capital inicial de cero. El riesgo es la dispersión entre resultados finales simulados, no volatilidad diaria.')
     st.caption('EUA y México incluyen los excedentes originados en cada país para calcular su rendimiento sobre la inversión inicial. La hija se muestra aparte: inicia en $0 y su rendimiento se calcula sobre sus aportaciones acumuladas, sin anualizar. Los valores esperados son promedios de los escenarios simulados; EUA ya incluye la conversión USD/MXN.')
+    st.caption('Cut off 5%: percentil 5 del saldo final de cada componente. En el renglón global, aproximadamente 5% de los escenarios termina por debajo de ese valor. Las transferencias entre acciones e hija hacen que el cut off de un componente no se convierta directamente en su VaR.')
+    st.subheader('Regla mensual de excedente')
+    if a['umbral'] is None:
+        st.info('La cuenta hija está desactivada: no se trasladan excedentes mensuales.')
+    else:
+        st.write(f'Cada **21 sesiones** se evalúan por separado las acciones de EUA y México. Si el valor de la cartera riesgosa supera en más de **{a["umbral"]:.2%}** su valor al inicio de ese bloque, se traslada **únicamente el excedente** a la cuenta hija del mismo país. La parte que permanece en acciones inicia el siguiente bloque; la hija gana la tasa segura desde la sesión siguiente.')
+        st.caption('Ejemplo: con $100,000 en acciones al inicio del bloque y umbral de 1.5%, el nivel es $101,500. Si al cierre hay $104,000, se trasladan $2,500 a la hija. Si hay $101,000 o menos, no se traslada dinero. No se inyecta capital nuevo ni se activa una venta por caída.')
+        st.metric('Traslado acumulado esperado a la hija',
+                  f'${a["simulacion"]["transferencias"].sum(axis=1).mean():,.0f} MXN')
     st.subheader('Rendimiento de la parte en tasa libre de riesgo')
     tasas_tabla = tabla_tasas_libres(a)
     lado_rf_us, lado_rf_mx = st.columns(2)
@@ -590,15 +607,16 @@ with resumen:
     st.caption('Esta tabla corresponde al capital colocado inicialmente en la tasa libre de riesgo de cada país (30% por defecto). En EUA, el interés se gana en USD; la última columna también incorpora el movimiento USD/MXN. Los excedentes de la hija usan las mismas tasas, pero se muestran en la cuenta hija para evitar duplicar intereses.')
     st.caption('Tasa triangular: cada corrida Markowitz recibe su propio sorteo y cada escenario de 252 sesiones recibe otro. La tasa de un escenario permanece fija durante toda la ruta. Con tasa fija, todas las corridas y escenarios usan el valor indicado.')
     st.subheader('Riesgo global')
-    c1,c2,c3 = st.columns(3)
+    c1,c2,c3,c4 = st.columns(4)
     c1.metric('Capital mediano final', f'${r["mediana"]:,.0f} MXN')
-    c2.metric('Prob. de terminar bajo el capital inicial', f'{r["prob_perdida"]:.1%}')
-    c3.metric('ES 95% · pérdida media de cola', f'${r["es95"]:,.0f}')
+    c2.metric('Cut off 5% · capital final', f'${r["p05"]:,.0f} MXN')
+    c3.metric('Prob. de terminar bajo el capital inicial', f'{r["prob_perdida"]:.1%}')
+    c4.metric('ES 95% · pérdida media de cola', f'${r["es95"]:,.0f}')
     st.caption(f'Capital inicial ${a["capital"]:,.0f} MXN · EUA {a["fr_us"]:.0%} · México {1-a["fr_us"]:.0%} · dentro de cada país: activos {a["fr_riesgo"]:.0%} / tasa {1-a["fr_riesgo"]:.0%}.')
     st.plotly_chart(banda(a['simulacion']['capital'], a['fecha_base'], 'Capital total expresado en MXN', 'MXN'), width='stretch')
     st.write('**Rango final por escenarios**')
-    st.dataframe(pd.DataFrame([{'Percentil 5':r['p05'], 'Mediana':r['mediana'], 'Media':r['media'], 'Percentil 95':r['p95']}]).style.format('${:,.0f}'), hide_index=True, width='stretch')
-    st.caption('El VaR mostrado arriba mide el percentil 95 de la pérdida respecto del capital inicial, en porcentaje; el ES es la pérdida media del 5% peor, en MXN. Ambas cifras dependen del modelo y son pérdidas al cierre, no necesidades intermedias de liquidez.')
+    st.dataframe(pd.DataFrame([{'Cut off 5%':r['p05'], 'Mediana':r['mediana'], 'Media':r['media'], 'Percentil 95':r['p95']}]).style.format('${:,.0f}'), hide_index=True, width='stretch')
+    st.caption('El cut off 5% es el percentil 5 del capital final simulado. El VaR 95% global equivale a la pérdida entre el capital inicial y ese cut off, truncada en cero y expresada en porcentaje. El ES es la pérdida media del 5% peor, en MXN. Son métricas al cierre, no necesidades intermedias de liquidez.')
     st.subheader('Bootstrap del rendimiento global')
     st.caption(f'Se calcularon {a["escenarios"]:,} escenarios prospectivos y luego {a["remuestreos"]:,} remuestreos con reemplazo de sus rendimientos finales. La estimación describe los escenarios; el intervalo bootstrap del 95% muestra la precisión de cada estadístico dentro de este modelo, no un intervalo de rendimientos futuros.')
     st.dataframe(a['tabla_bootstrap'].style.format({
