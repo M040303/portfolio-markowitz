@@ -56,6 +56,25 @@ class TestProspectivo(unittest.TestCase):
         self.assertTrue(np.all(x['hijo'][:, -1] > 0))
         self.assertTrue(np.all(x['transferencias'] > 0))
 
+    def test_stop_loss_vende_una_vez_y_refugio_devenga_desde_dia_siguiente(self):
+        r = self.r.copy()
+        r['US1'] = -.02
+        tasa_us = np.full(3, .12)
+        x = self.simular(retornos=r, tasa_us=tasa_us,
+                         umbral_excedente=None, umbral_stop_loss=.015)
+        self.assertTrue(np.all(x['dias_stop_eua'][:, 0] == 1))
+        self.assertTrue(np.all(x['dias_stop_eua'][:, 1] == 0))
+        np.testing.assert_allclose(x['refugio_eua_usd'][:, 0], 0.)
+        np.testing.assert_allclose(x['refugio_eua_usd'][:, 1], 10.5 * .98)
+        np.testing.assert_allclose(x['refugio_eua_usd'][:, 2],
+                                   10.5 * .98 * 1.12**(1/252))
+        np.testing.assert_allclose(x['salidas_stop_eua_mxn'][:, 0], 210 * .98)
+        tabla = tabla_resumen_componentes(x, self.fx, 1000., .6, .7)
+        self.assertAlmostEqual(tabla.iloc[1:]['Ganancia esperada (MXN)'].sum(),
+                               tabla.iloc[0]['Ganancia esperada (MXN)'])
+        self.assertAlmostEqual(tabla.iloc[1:]['Valor final esperado (MXN)'].sum(),
+                               tabla.iloc[0]['Valor final esperado (MXN)'])
+
     def test_desglose_concilia_en_cada_dia_y_escenario(self):
         r = self.r.copy(); r.iloc[:, :2] = .03; r.iloc[:, 2:] = -.01
         fx = self.fx.copy(); fx[:, 1:] = np.linspace(19., 23., 252)

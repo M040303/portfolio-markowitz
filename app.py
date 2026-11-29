@@ -273,6 +273,22 @@ def tabla_pesos(analisis: dict) -> pd.DataFrame:
     return pd.DataFrame(filas)
 
 
+def tabla_salidas_stop(analisis: dict) -> pd.DataFrame:
+    """Frecuencia y primera sesión de salida por acción entre los escenarios."""
+    sim = analisis['simulacion']
+    filas = []
+    for pais, tickers, clave in [('EUA', analisis['us'], 'dias_stop_eua'),
+                                  ('México', analisis['mx'], 'dias_stop_mexico')]:
+        for i, ticker in enumerate(tickers):
+            dias = sim[clave][:, i]
+            salidas = dias[dias > 0]
+            filas.append({'País': pais, 'Activo': ticker,
+                          'Probabilidad de salida': len(salidas) / len(dias),
+                          'Sesión media de salida': float(salidas.mean()) if len(salidas) else np.nan,
+                          'Sesión mínima': int(salidas.min()) if len(salidas) else np.nan})
+    return pd.DataFrame(filas)
+
+
 def tabla_rendimientos(analisis: dict) -> pd.DataFrame:
     e = analisis['esperados']
     capital = analisis['capital']
@@ -336,6 +352,10 @@ def excel_descargable(analisis: dict) -> bytes:
         'México con hija MXN': simul['mexico_con_hija'][:, -1],
         'Seguro EUA final USD': simul['seguro_eua_usd'][:, -1],
         'Seguro México final MXN': simul['seguro_mexico_mxn'][:, -1],
+        'Refugio stop EUA final USD': simul['refugio_eua_usd'][:, -1],
+        'Refugio stop México final MXN': simul['refugio_mexico_mxn'][:, -1],
+        'Número de acciones con stop EUA': (simul['dias_stop_eua'] > 0).sum(axis=1),
+        'Número de acciones con stop México': (simul['dias_stop_mexico'] > 0).sum(axis=1),
         'Capital final sin cambio FX': simul['capital_sin_fx'][:, -1],
         'Cuenta hija final MXN': simul['hijo'][:, -1],
         'USD/MXN final': analisis['fx'][:, -1], 'Rf EUA anual': analisis['rf_us'],
@@ -346,6 +366,8 @@ def excel_descargable(analisis: dict) -> bytes:
     resumen.loc['VaR global 95% (%)', 'Valor'] = 100 * analisis['riesgo']['var95_pct']
     resumen.loc['Umbral mensual de excedente (%)', 'Valor'] = (
         100 * analisis['umbral'] if analisis['umbral'] is not None else np.nan)
+    resumen.loc['Stop loss individual (%)', 'Valor'] = (
+        100 * analisis['stop_loss'] if analisis['stop_loss'] is not None else np.nan)
     resumen.loc['Traslado esperado a hija (MXN)', 'Valor'] = float(
         simul['transferencias'].sum(axis=1).mean())
     trayectorias = pd.DataFrame({
@@ -365,6 +387,7 @@ def excel_descargable(analisis: dict) -> bytes:
         tabla_rendimientos(analisis).to_excel(writer, sheet_name='Rendimientos_esperados', index=False)
         tabla_pesos(analisis).to_excel(writer, sheet_name='Pesos', index=False)
         tabla_tasas_libres(analisis).to_excel(writer, sheet_name='Tasas_libres', index=False)
+        tabla_salidas_stop(analisis).to_excel(writer, sheet_name='Salidas_stop_loss', index=False)
         tabla_resumen_componentes(simul, analisis['fx'], analisis['capital'],
                                   analisis['fr_us'], analisis['fr_riesgo']).to_excel(
                                       writer, sheet_name='Resumen_portafolio', index=False)
@@ -435,10 +458,10 @@ with st.sidebar:
             help='Remuestrea los rendimientos finales de los escenarios para estimar la precisión de sus estadísticos.')
         semilla = st.number_input('Semilla', 0, 2_147_483_647, 20261119)
         aplicar_hijo = st.checkbox('Trasladar excedente mensual a cartera hija segura', value=True)
-        umbral = st.number_input('Umbral mensual (%)', min_value=0., max_value=99., value=1.5, step=.1,
-                                 disabled=not aplicar_hijo,
-                                 help='Cada 21 sesiones se compara el valor de la cartera riesgosa de cada país con su valor al inicio del bloque. Sólo el excedente sobre este porcentaje pasa a la cuenta hija segura.') / 100
-        st.caption('Regla de excedente: cada 21 sesiones, si la cartera riesgosa de un país supera su saldo al inicio del bloque más el umbral, sólo esa ganancia excedente pasa a la hija y desde el día siguiente gana la tasa segura de ese país. Si no supera el umbral, no hay traslado. Esta regla no vende por pérdidas.')
+        aplicar_stop = st.checkbox('Aplicar stop loss individual a cada acción', value=True)
+        umbral = st.number_input('Umbral compartido (%)', min_value=.1, max_value=99., value=1.5, step=.1,
+                                 help='Arriba: cada 21 sesiones, sólo el excedente de la cartera riesgosa de cada país pasa a la hija. Abajo: cada acción que caiga este porcentaje desde su compra se vende al cierre y pasa al refugio seguro.') / 100
+        st.caption('Umbral superior: se evalúa cada 21 sesiones por cartera país. Stop loss inferior: se evalúa diariamente por acción contra su precio de compra. La venta simulada usa el cierre de la sesión que cruza el nivel; puede ser peor que el porcentaje elegido.')
         ejecutar = st.form_submit_button('Generar análisis', type='primary', width='stretch')
 
 if ejecutar:
@@ -504,7 +527,8 @@ if ejecutar:
             simul = simular_portafolio(retornos_diarios, pesos_us['sharpe'], pesos_mx['sharpe'],
                                       list(us), list(mx), fx, rf_us, rf_mx,
                                       float(capital), fr_us, fr_riesgo, int(semilla)+8,
-                                      umbral if aplicar_hijo else None)
+                                      umbral if aplicar_hijo else None,
+                                      umbral if aplicar_stop else None)
             riesgo = estadisticas_riesgo(simul['capital'][:, -1], float(capital))
             esperados = rendimientos_esperados(simul, float(capital), fr_us)
         with st.spinner('Calculando intervalos bootstrap del rendimiento global…'):
@@ -526,7 +550,8 @@ if ejecutar:
             replicas_bootstrap=replicas_bootstrap, remuestreos=int(remuestreos),
             capital=float(capital), fr_us=fr_us, fr_riesgo=fr_riesgo,
             corridas=int(corridas), carteras=int(carteras), escenarios=int(escenarios),
-            umbral=umbral if aplicar_hijo else None)
+            umbral=umbral if aplicar_hijo else None,
+            stop_loss=umbral if aplicar_stop else None)
     except Exception as exc:
         st.error(f'No se completó el análisis: {exc}')
 
@@ -569,7 +594,7 @@ with resumen:
         'Ganancia esperada (MXN)': '${:,.0f}',
         'Rendimiento': '{:.2%}', 'Riesgo (desv. % sobre base)': '{:.2%}',
         'VaR 95%': '{:.2%}'}, na_rep='—'), hide_index=True, width='stretch')
-    st.caption('La ganancia de las carteras de acciones incluye los excedentes retirados y enviados a la hija; la ganancia de la hija excluye esas aportaciones. Así, las ganancias de los seis componentes suman la ganancia global. En las hijas, el rendimiento y el riesgo se calculan sobre las aportaciones esperadas, no sobre un capital inicial de cero. El riesgo es la dispersión entre resultados finales simulados, no volatilidad diaria.')
+    st.caption('La ganancia de las acciones incluye el capital trasladado a la hija y al refugio por stop loss; la ganancia de estas cuentas excluye esas aportaciones. Así, el desglose concilia con la ganancia global. El rendimiento de las cuentas que inician en cero se calcula sobre sus aportaciones esperadas. El riesgo es la dispersión entre resultados finales simulados, no volatilidad diaria.')
     st.caption('EUA y México incluyen los excedentes originados en cada país para calcular su rendimiento sobre la inversión inicial. La hija se muestra aparte: inicia en $0 y su rendimiento se calcula sobre sus aportaciones acumuladas, sin anualizar. Los valores esperados son promedios de los escenarios simulados; EUA ya incluye la conversión USD/MXN.')
     st.caption('Cut off 5%: percentil 5 del saldo final de cada componente. En el renglón global, aproximadamente 5% de los escenarios termina por debajo de ese valor. Las transferencias entre acciones e hija hacen que el cut off de un componente no se convierta directamente en su VaR.')
     st.subheader('Regla mensual de excedente')
@@ -580,6 +605,24 @@ with resumen:
         st.caption('Ejemplo: con $100,000 en acciones al inicio del bloque y umbral de 1.5%, el nivel es $101,500. Si al cierre hay $104,000, se trasladan $2,500 a la hija. Si hay $101,000 o menos, no se traslada dinero. No se inyecta capital nuevo ni se activa una venta por caída.')
         st.metric('Traslado acumulado esperado a la hija',
                   f'${a["simulacion"]["transferencias"].sum(axis=1).mean():,.0f} MXN')
+    st.subheader('Stop loss individual')
+    if a['stop_loss'] is None:
+        st.info('El stop loss está desactivado: las acciones permanecen hasta el final, salvo los traspasos de excedentes.')
+    else:
+        st.write(f'Cada acción se vigila **diariamente en su moneda local**. Cuando su valor cae **{a["stop_loss"]:.2%} o más respecto a su precio de compra**, se vende toda esa posición al cierre de la sesión y no se recompra durante la ruta. El saldo pasa al refugio de su país y gana su tasa segura desde el día siguiente.')
+        st.caption('Ejemplo: comprada a $100 con stop de 1.5%, la acción se vende al primer cierre de $98.50 o menos. Si cierra a $98.20, la simulación vende a $98.20, no a $98.50. En EUA el disparador se mide en USD; el saldo final también depende del USD/MXN.')
+        salidas = tabla_salidas_stop(a)
+        s1,s2,s3 = st.columns(3)
+        s1.metric('Rutas con alguna acción vendida',
+                  f'{np.mean(((a["simulacion"]["dias_stop_eua"] > 0).any(axis=1) | (a["simulacion"]["dias_stop_mexico"] > 0).any(axis=1))):.1%}')
+        s2.metric('Refugio EUA · saldo final esperado',
+                  f'${(a["simulacion"]["refugio_eua_usd"][:, -1] * a["fx"][:, -1]).mean():,.0f} MXN')
+        s3.metric('Refugio México · saldo final esperado',
+                  f'${a["simulacion"]["refugio_mexico_mxn"][:, -1].mean():,.0f} MXN')
+        st.dataframe(salidas.style.format({'Probabilidad de salida': '{:.1%}',
+            'Sesión media de salida': '{:.0f}', 'Sesión mínima': '{:.0f}'}, na_rep='—'),
+            hide_index=True, width='stretch')
+        st.caption('La probabilidad de salida es la proporción de rutas en que esa acción cruza el umbral al menos una vez. Un stop de 1.5% diario respecto a la compra puede activarse con frecuencia; ajusta el porcentaje para explorar la sensibilidad.')
     st.subheader('Rendimiento de la parte en tasa libre de riesgo')
     tasas_tabla = tabla_tasas_libres(a)
     lado_rf_us, lado_rf_mx = st.columns(2)
@@ -692,7 +735,7 @@ with markowitz:
 
 with trayectorias:
     st.subheader('Evolución diaria del capital invertido')
-    st.write('Pulsa **Reproducir** o mueve el control de sesión. Cada escenario muestra una ruta diaria aleatoria del bootstrap; el promedio de muchas rutas se ve más suave. EUA y México excluyen la hija para que los tres saldos sumen el total.')
+    st.write('Pulsa **Reproducir** o mueve el control de sesión. Cada escenario muestra una ruta diaria aleatoria del bootstrap; el promedio de muchas rutas se ve más suave. EUA y México incluyen sus refugios por stop loss y excluyen la hija, de modo que los tres saldos suman el total.')
     vista = st.radio('Trayectoria de la animación', ['Escenario individual', 'Promedio de escenarios'], horizontal=True)
     escenario_elegido = (st.number_input('Número de escenario', min_value=1, max_value=a['escenarios'], value=1, step=1) - 1
                          if vista == 'Escenario individual' else None)
