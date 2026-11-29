@@ -16,7 +16,7 @@ import streamlit as st
 import yfinance as yf
 
 from prospectivo import (
-    ajustar_fx_arma_garch, bootstrap_rendimiento_global, estadisticas_riesgo, optimizar_asignacion_paises, optimizar_markowitz,
+    ajustar_fx_arma_garch, bootstrap_rendimiento_global, comparar_ventanas_historicas, estadisticas_riesgo, optimizar_asignacion_paises, optimizar_markowitz,
     preparar_rendimientos, preparar_rendimientos_diarios, rendimientos_esperados, simular_fx,
     seleccionar_activos_por_correlacion, simular_portafolio, sortear_tasa,
     tabla_resumen_componentes,
@@ -255,14 +255,21 @@ def tabla_pesos(analisis: dict) -> pd.DataFrame:
         ('México', analisis['mx'], analisis['pesos_mx']['sharpe'], 1-analisis['fr_us']),
     ]:
         for ticker, peso in zip(tickers, pesos):
+            monto_mxn = (analisis['capital'] * peso * analisis['fr_riesgo']
+                         * fraccion_pais)
             filas.append({'País': pais, 'Activo': ticker,
                           'Peso en cartera riesgosa': peso,
                           'Peso en capital del país': peso * analisis['fr_riesgo'],
-                          'Peso en capital global': peso * analisis['fr_riesgo'] * fraccion_pais})
+                          'Peso en capital global': peso * analisis['fr_riesgo'] * fraccion_pais,
+                          'Inversión inicial (MXN)': monto_mxn,
+                          'Inversión inicial (USD)': monto_mxn / analisis['spot'] if pais == 'EUA' else np.nan})
         filas.append({'País': pais, 'Activo': 'Tasa libre de riesgo',
                       'Peso en cartera riesgosa': np.nan,
                       'Peso en capital del país': 1-analisis['fr_riesgo'],
-                      'Peso en capital global': (1-analisis['fr_riesgo']) * fraccion_pais})
+                      'Peso en capital global': (1-analisis['fr_riesgo']) * fraccion_pais,
+                      'Inversión inicial (MXN)': analisis['capital'] * (1-analisis['fr_riesgo']) * fraccion_pais,
+                      'Inversión inicial (USD)': (analisis['capital'] * (1-analisis['fr_riesgo'])
+                                                  * fraccion_pais / analisis['spot']) if pais == 'EUA' else np.nan})
     return pd.DataFrame(filas)
 
 
@@ -368,6 +375,7 @@ def excel_descargable(analisis: dict) -> bytes:
             for ticker in lista]).to_excel(writer, sheet_name='Seleccion_activos', index=False)
         pd.DataFrame([analisis['asignacion_global']]).to_excel(writer, sheet_name='Asignacion_global', index=False)
         analisis['frontera_global'].to_excel(writer, sheet_name='Markowitz_global', index=False)
+        analisis['comparativa_historica'].to_excel(writer, sheet_name='Comparativa_1_2_3_anos', index=False)
         escenarios.to_excel(writer, sheet_name='Escenarios', index=False)
         analisis['tabla_bootstrap'].to_excel(writer, sheet_name='Bootstrap_resumen', index=False)
         analisis['replicas_bootstrap'].to_excel(writer, sheet_name='Bootstrap_replicas', index=False)
@@ -404,8 +412,8 @@ with st.sidebar:
         st.subheader('Horizonte y capital')
         inicio = st.date_input('Inicio del histórico', value=date(2018,1,1))
         corte = st.date_input('Fecha de valoración', value=date.today())
-        completar_historico = st.checkbox('Ampliar histórico si faltan meses para Markowitz', value=True,
-            help='Si el rango elegido no alcanza 24 rendimientos mensuales, descarga datos desde tres años antes de la valoración. La fecha de valoración no cambia.')
+        completar_historico = st.checkbox('Ampliar histórico para comparación de 1, 2 y 3 años', value=True,
+            help='Descarga desde cuatro años antes de la valoración si hace falta. Así suele haber 756 sesiones comunes para comparar tres años bursátiles, además de los 24 meses de Markowitz.')
         capital = st.number_input('Capital inicial (MXN)', min_value=1_000., value=1_000_000., step=50_000.)
         st.caption('La asignación EUA/México se calculará con Markowitz sobre los dos portafolios completos, expresados en MXN.')
         fr_riesgo = st.slider('Activos con riesgo dentro de cada país (%)', 0, 100, 70, 5) / 100
@@ -441,10 +449,9 @@ if ejecutar:
             todos = pool_us + pool_mx
         if not inicio < corte <= date.today():
             raise ValueError('El histórico debe iniciar antes de la valoración y ésta no puede ser futura.')
-        meses_potenciales = (corte.year - inicio.year) * 12 + corte.month - inicio.month - 1
         inicio_efectivo = inicio
-        if completar_historico and meses_potenciales < 24:
-            inicio_efectivo = min(inicio, (pd.Timestamp(corte) - pd.DateOffset(years=3)).date())
+        if completar_historico:
+            inicio_efectivo = min(inicio, (pd.Timestamp(corte) - pd.DateOffset(years=4)).date())
         if not (rf_us_par[0] <= rf_us_par[1] <= rf_us_par[2] and rf_mx_par[0] <= rf_mx_par[1] <= rf_mx_par[2]):
             raise ValueError('En cada tasa debe cumplirse mínimo ≤ moda ≤ máximo.')
         with st.spinner('Descargando históricos y estimando el modelo USD/MXN…'):
@@ -479,6 +486,9 @@ if ejecutar:
             asignacion_global, frontera_global = optimizar_asignacion_paises(
                 retornos_diarios, fx_historico, pesos_us['sharpe'], pesos_mx['sharpe'],
                 list(us), list(mx), fr_riesgo, rf_us_par[1], rf_mx_par[1])
+            comparativa_historica = comparar_ventanas_historicas(
+                retornos_diarios, fx_historico, pesos_us['sharpe'], pesos_mx['sharpe'],
+                list(us), list(mx), fr_riesgo, rf_us_par[1], rf_mx_par[1])
             fr_us = asignacion_global['eua']
             fx_diario = simular_fx(s0, p_fx, int(escenarios), 252, int(semilla)+5)
             fx = fx_diario
@@ -502,6 +512,7 @@ if ejecutar:
             ganadores_us=gan_us, ganadores_mx=gan_mx, pesos_us=pesos_us,
             pesos_mx=pesos_mx, cuadros_us=cuadros_us, cuadros_mx=cuadros_mx,
             asignacion_global=asignacion_global, frontera_global=frontera_global,
+            comparativa_historica=comparativa_historica,
             parametros_fx=p_fx, spot=s0, fecha_base=fecha_base, fx=fx,
             rf_us=rf_us, rf_mx=rf_mx, simulacion=simul, riesgo=riesgo,
             esperados=esperados, tabla_bootstrap=tabla_bootstrap,
@@ -624,6 +635,14 @@ with markowitz:
     g3.metric('Sharpe histórico global anualizado', f'{a["asignacion_global"]["sharpe_anual"]:.2f}')
     st.plotly_chart(grafica_asignacion_global(a['frontera_global'], a['asignacion_global']), width='stretch')
     st.caption('Cada punto combina los dos portafolios completos, incluyendo su parte 70/30, con pesos EUA/México de 0% a 100% y sin posiciones cortas. Se usan sesiones históricas coincidentes y USD/MXN histórico para medir ambos en MXN; el máximo Sharpe se calcula contra la tasa mexicana central. Esta estimación usa ponderaciones constantes para medir la frontera; la simulación prospectiva hace una compra inicial y no rebalancea.')
+    st.subheader('Comparativa histórica · 1, 2 y 3 años')
+    st.caption('Se conservan las acciones y sus pesos del análisis principal. Para cada ventana de 252, 504 o 756 sesiones coincidentes se recalcula sólo la distribución óptima entre los dos países. Los retornos, la volatilidad y Sharpe son históricos anualizados en MXN; no son los resultados simulados a futuro.')
+    st.dataframe(a['comparativa_historica'].style.format({
+        'Retorno EUA anualizado (MXN)': '{:.2%}', 'Retorno México anualizado': '{:.2%}',
+        'Peso EUA óptimo': '{:.1%}', 'Peso México óptimo': '{:.1%}',
+        'Retorno global anualizado': '{:.2%}', 'Volatilidad global anualizada': '{:.2%}',
+        'Sharpe global anualizado': '{:.2f}'}, na_rep='—'),
+        hide_index=True, width='stretch')
     st.subheader('Optimización dentro de cada país')
     st.write('Los puntos rojos conservan el máximo Sharpe encontrado en corridas previas; el rombo identifica la mínima varianza de la corrida y el punto naranja muestra la asignación entre activos y tasa configurada. La tasa cambia entre corridas conforme a su distribución.')
     pesos_tabla = tabla_pesos(a)
@@ -637,7 +656,8 @@ with markowitz:
         st.caption(f'Estimación basada en rendimientos históricos: {retorno_us:.2%} mensual, en USD.')
         st.dataframe(pesos_tabla.loc[pesos_tabla['País']=='EUA'].style.format(
             {'Peso en cartera riesgosa':'{:.1%}', 'Peso en capital del país':'{:.1%}',
-             'Peso en capital global':'{:.1%}'}, na_rep='—'), hide_index=True, width='stretch')
+             'Peso en capital global':'{:.1%}', 'Inversión inicial (MXN)':'${:,.0f}',
+             'Inversión inicial (USD)':'US${:,.0f}'}, na_rep='—'), hide_index=True, width='stretch')
     with lado_mx:
         st.plotly_chart(trazar_optimizacion(a['cuadros_mx'], a['ganadores_mx'], 'México · MXN', a['fr_riesgo']), width='stretch')
         mejor_mx = a['ganadores_mx'].loc[a['ganadores_mx']['Sharpe máximo'].idxmax()]
@@ -647,8 +667,9 @@ with markowitz:
         st.caption(f'Estimación basada en rendimientos históricos: {retorno_mx:.2%} mensual, en MXN.')
         st.dataframe(pesos_tabla.loc[pesos_tabla['País']=='México'].style.format(
             {'Peso en cartera riesgosa':'{:.1%}', 'Peso en capital del país':'{:.1%}',
-             'Peso en capital global':'{:.1%}'}, na_rep='—'), hide_index=True, width='stretch')
-    st.caption('Los pesos de cada activo aparecen dentro de la cartera riesgosa, dentro del capital de su país y respecto al capital global inicial. La fila de tasa libre de riesgo completa el 100% de cada país.')
+             'Peso en capital global':'{:.1%}', 'Inversión inicial (MXN)':'${:,.0f}',
+             'Inversión inicial (USD)':'US${:,.0f}'}, na_rep='—'), hide_index=True, width='stretch')
+    st.caption('La inversión inicial de cada acción es el capital global multiplicado por su peso global. Para EUA se muestra además su equivalente en USD al tipo de cambio inicial. La fila de tasa libre de riesgo completa el 100% del capital de cada país.')
     st.caption('Cada cartera riesgosa se optimiza en su propia moneda. Las líneas son de asignación de capital (CAL); no se les denomina CML porque las cinco acciones seleccionadas no representan necesariamente al mercado completo.')
 
 with trayectorias:
