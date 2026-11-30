@@ -572,7 +572,10 @@ if a['inicio_efectivo'] < a['inicio_solicitado']:
 if a['parametros_fx'].alpha + a['parametros_fx'].beta >= .995:
     st.warning('El GARCH estimado tiene persistencia muy alta. A un año, las bandas pueden ser especialmente sensibles a los parámetros y a los choques extremos.')
 
-resumen, markowitz, trayectorias, modelo, datos = st.tabs(['Decisión', 'Markowitz y línea de capital', 'Escenarios a 12 meses', 'Modelo del dólar', 'Datos y descarga'])
+resumen, markowitz, trayectorias, modelo, datos, formulas = st.tabs([
+    'Decisión', 'Markowitz y línea de capital', 'Escenarios a 12 meses',
+    'Modelo del dólar', 'Datos y descarga', 'Fórmulas y cálculo',
+])
 with resumen:
     st.subheader('Rendimientos esperados a 12 meses')
     t1,t2,t3,t4 = st.columns(4)
@@ -796,6 +799,56 @@ with datos:
     st.download_button('Descargar resultados en Excel', excel_descargable(a),
                        file_name='portafolio_internacional_prospectivo.xlsx',
                        mime='application/vnd.openxmlformats-officedocument.spreadsheetml.sheet', type='primary')
+
+with formulas:
+    st.header('Fórmulas y cálculo del portafolio')
+    st.write('Estas expresiones corresponden a los cálculos de la app. Los rendimientos de acciones se calculan con precios de cierre; el dólar se modela con rendimientos logarítmicos.')
+
+    with st.expander('1. Rendimientos y selección de acciones', expanded=True):
+        st.latex(r'r_{i,t}=\frac{P_{i,t}}{P_{i,t-1}}-1')
+        st.write('Para Markowitz se usan rendimientos mensuales de meses completos. Para correlaciones y escenarios futuros se usan rendimientos diarios. La correlación se calcula sobre rendimientos, no sobre precios:')
+        st.latex(r'\rho_{ij}=\frac{\operatorname{Cov}(r_i,r_j)}{\sigma_i\sigma_j}')
+        st.write('En la selección automática se buscan tres acciones y otras dos con el mayor número posible de correlaciones cruzadas negativas: son seis pares. Si varias combinaciones empatan, se elige la de menor varianza con pesos iguales de 20% por acción. Se descartan símbolos sin histórico suficiente.')
+
+    with st.expander('2. Markowitz, Sharpe y línea de asignación'):
+        st.latex(r'\mu_p=\boldsymbol{w}^{\mathsf T}\boldsymbol{\mu},\qquad \sigma_p^2=\boldsymbol{w}^{\mathsf T}\Sigma\boldsymbol{w},\qquad \sigma_p=\sqrt{\sigma_p^2}')
+        st.latex(r'R_{f,m}=(1+R_{f,a})^{1/12}-1,\qquad S_p=\frac{\mu_p-R_{f,m}}{\sigma_p}')
+        st.write('Los pesos de las cinco acciones de cada país suman 100% y no pueden ser negativos. En cada corrida se prueban las carteras configuradas y se identifican la de mayor Sharpe y la de menor varianza. La tasa libre de riesgo se sortea de nuevo en cada corrida si se eligió una distribución triangular.')
+        st.write('El Sharpe mostrado para cada corrida se anualiza multiplicando el Sharpe mensual por la raíz de 12.')
+        st.latex(r'\sigma(a)=a\sigma_p,\qquad \mu(a)=R_{f,m}+a(\mu_p-R_{f,m})')
+        st.write(f'Esta es la línea punteada de asignación de capital: parte de la tasa segura y llega a la cartera riesgosa. El punto naranja usa a = {a["fr_riesgo"]:.0%} en acciones y 1 − a en tasa segura. Su pendiente depende del rendimiento adicional de las acciones respecto de esa tasa; por eso puede verse casi horizontal.')
+
+    with st.expander('3. Asignación entre EUA y México'):
+        st.latex(r'R_{f,d}=(1+R_{f,a})^{1/252}-1')
+        st.latex(r'r_{US,d}^{local}=a\,r_{acciones,US,d}+(1-a)R_{f,US,d}')
+        st.latex(r'r_{US,d}^{MXN}=(1+r_{US,d}^{local})(1+r_{FX,d})-1')
+        st.latex(r'r_{G,d}=b\,r_{US,d}^{MXN}+(1-b)r_{MX,d}')
+        st.write('La cartera mexicana combina de la misma forma acciones y tasa segura, en pesos. La app prueba 1,001 valores de b entre 0% y 100% para encontrar la asignación inicial EUA/México con mayor Sharpe histórico, usando las dos carteras completas expresadas en MXN. La comparación de 1, 2 y 3 años mantiene los pesos de las acciones y vuelve a optimizar sólo b.')
+
+    with st.expander('4. Dólar y escenarios diarios'):
+        st.latex(r'g_t=100\log\!\left(\frac{S_t}{S_{t-1}}\right)')
+        st.latex(r'g_t=m+\phi_1(g_{t-1}-m)+\phi_2(g_{t-2}-m)+\theta_1\varepsilon_{t-1}+\theta_2\varepsilon_{t-2}+\varepsilon_t')
+        st.latex(r'h_t=\omega+\alpha\varepsilon_{t-1}^{2}+\beta h_{t-1},\qquad \varepsilon_t=\sqrt{h_t}\,z_t')
+        st.latex(r'S_t=S_{t-1}\exp(g_t/100)')
+        st.write('El USD/MXN se simula con ARMA(2,2) para el rendimiento logarítmico y GARCH(1,1) con innovaciones t de Student para la volatilidad. En cada escenario se remuestrea diariamente una fila conjunta de los diez rendimientos históricos; así se conserva su dependencia en ese día. Las rutas del dólar se generan por separado. Cada tasa segura se sortea por escenario y permanece fija durante sus 252 sesiones.')
+        st.latex(r'V_{i,t}=V_{i,t-1}(1+r_{i,t}^{*}),\qquad V_{seguro,t}=V_{seguro,t-1}(1+R_{f,d})')
+        st.write('Los saldos en USD se convierten a MXN con el dólar simulado del mismo día. La suma de las cuentas de EUA, México y la hija da el capital global de cada ruta.')
+
+    with st.expander('5. Cuenta hija y stop loss'):
+        st.latex(r'T_{c,k}=\max\{0,\;V_{riesgo,c,k}^{fin}-(1+u)V_{riesgo,c,k}^{inicio}\}')
+        st.write(f'Cada 21 sesiones se calcula por país el excedente sobre u = {a["umbral"]:.2%}.' if a['umbral'] is not None else 'La regla de excedente está desactivada en este análisis.')
+        st.write('Sólo ese excedente pasa a la hija y comienza a ganar la tasa segura desde la siguiente sesión. Es un traspaso interno: no agrega capital nuevo.')
+        st.latex(r'\text{salida de la acción }i\text{ si }\frac{P_{i,t}}{P_{i,0}}\leq 1-s')
+        st.write(f'El stop loss individual se activa con s = {a["stop_loss"]:.2%}.' if a['stop_loss'] is not None else 'El stop loss individual está desactivado en este análisis.')
+        st.write('Al activarse, la acción se vende al cierre y su saldo pasa al refugio de su país, que gana la tasa segura desde la sesión siguiente. La posición no se recompra en esa ruta.')
+
+    with st.expander('6. Rendimiento, VaR y bootstrap final'):
+        st.latex(r'R_k=\frac{C_{k,T}}{C_0}-1,\qquad \bar R=\frac{1}{N}\sum_{k=1}^{N}R_k')
+        st.latex(r'\Pr(\mathrm{pérdida})=\frac{\#\{k:C_{k,T}<C_0\}}{N}')
+        st.latex(r'\operatorname{VaR}_{95\%}=\frac{\max\{0,\;C_0-Q_{5\%}(C_T)\}}{C_0}')
+        st.latex(r'\operatorname{ES}_{95\%}=\max\{0,\;\operatorname{E}[C_0-C_T\mid C_T\leq Q_{5\%}(C_T)]\}')
+        st.write('El cut off 5% es el percentil 5 del capital final. El VaR global se muestra como porcentaje de la inversión inicial y el ES como pérdida media en pesos de la cola inferior. El rendimiento esperado es el promedio de las rutas, no un resultado garantizado.')
+        st.write(f'Por último, {a["remuestreos"]:,} réplicas bootstrap toman con reemplazo los {a["escenarios"]:,} rendimientos finales simulados. Con sus percentiles 2.5% y 97.5% se construyen intervalos para los estadísticos. Estas réplicas no son rutas económicas nuevas.')
 
 st.divider()
 st.caption('Análisis académico de escenarios; no es una predicción garantizada ni asesoría financiera. No se incluyen impuestos, costos, deslizamientos ni coberturas cambiarias.')
